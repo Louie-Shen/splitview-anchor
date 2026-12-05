@@ -83,6 +83,7 @@ class nsZenViewSplitter extends nsZenDOMOperatedFeature {
   minResizeWidth;
 
   _lastOpenedTab = null;
+  _replacingAnchoredTab = false;
 
   MAX_TABS = 4;
 
@@ -160,6 +161,32 @@ class nsZenViewSplitter extends nsZenDOMOperatedFeature {
     if (groupIndex < 0) {
       return;
     }
+    const splitData = this._data[groupIndex];
+    if (splitData.anchorTab === tab) {
+      this.setAnchorTab(null, splitData);
+    } else if (
+      splitData.anchorTab &&
+      splitData.tabs.length === 2 &&
+      groupIndex === this.currentView
+    ) {
+      const anchorTab = splitData.anchorTab;
+      const { side, paneSizes } = this.#getAnchorPickerContinuation(
+        splitData,
+        anchorTab
+      );
+      this.setAnchorTab(null, splitData);
+      this.removeTabFromGroup(tab, groupIndex, {
+        forUnsplit: true,
+      });
+      setTimeout(() => {
+        if (!anchorTab.isConnected || anchorTab.closing) {
+          return;
+        }
+        gBrowser.selectedTab = anchorTab;
+        this.createEmptySplit(side, { anchorTab, paneSizes });
+      }, 0);
+      return;
+    }
     this.removeTabFromGroup(tab, groupIndex, {
       forUnsplit: true,
     });
@@ -194,7 +221,192 @@ class nsZenViewSplitter extends nsZenDOMOperatedFeature {
     if (previousTab && !previousTab.hasAttribute("zen-empty-tab")) {
       this._lastOpenedTab = previousTab;
     }
+    if (this.#maybeReplaceAnchoredSplitTab(event.target)) {
+      this.onLocationChange(event.target.linkedBrowser);
+      return;
+    }
     this.onLocationChange(event.target.linkedBrowser);
+  }
+
+  #maybeReplaceAnchoredSplitTab(tab) {
+    if (
+      this._replacingAnchoredTab ||
+      this.waitingForSplitTab ||
+      this.currentView < 0
+    ) {
+      return false;
+    }
+
+    const splitData = this._data[this.currentView];
+    const anchorTab = splitData?.anchorTab;
+    if (
+      !anchorTab ||
+      splitData.tabs.length !== 2 ||
+      splitData.tabs.includes(tab) ||
+      tab.hidden ||
+      tab.pinned ||
+      tab.splitView ||
+      tab.hasAttribute("zen-empty-tab") ||
+      tab.hasAttribute("zen-essential") ||
+      tab.hasAttribute("zen-glance-tab") ||
+      tab.hasAttribute("zen-live-folder-item-id")
+    ) {
+      return false;
+    }
+
+    const anchorWorkspace = anchorTab.getAttribute("zen-workspace-id");
+    const replacementWorkspace = tab.getAttribute("zen-workspace-id");
+    if (anchorWorkspace !== replacementWorkspace) {
+      return false;
+    }
+
+    const replaceableTab = splitData.tabs.find(
+      splitTab => splitTab !== anchorTab
+    );
+    return this.replaceTabInSplit(replaceableTab, tab, splitData);
+  }
+
+  /**
+   * Replaces the non-anchored tab in a two-tab split without dissolving the
+   * split group or rebuilding its layout.
+   *
+   * @param {Tab} oldTab - The split tab to replace.
+   * @param {Tab} newTab - The tab that should take its place.
+   * @param {object} [splitData] - The split data containing oldTab.
+   * @returns {boolean} Whether the replacement was performed.
+   */
+  replaceTabInSplit(oldTab, newTab, splitData = undefined) {
+    splitData ??= this._data.find(group => group.tabs.includes(oldTab));
+    if (
+      !splitData ||
+      splitData.tabs.length !== 2 ||
+      splitData.anchorTab === oldTab ||
+      !splitData.tabs.includes(oldTab) ||
+      splitData.tabs.includes(newTab) ||
+      newTab.splitView
+    ) {
+      return false;
+    }
+
+    const oldTabIndex = splitData.tabs.indexOf(oldTab);
+    const splitNode = this.getSplitNodeFromTab(oldTab);
+    if (!splitNode) {
+      return false;
+    }
+
+    this._replacingAnchoredTab = true;
+    try {
+      const splitGroup = oldTab.group?.hasAttribute("split-view-group")
+        ? oldTab.group
+        : null;
+
+      this.#moveTabsToContainer([newTab], oldTab);
+      if (splitGroup) {
+        gBrowser.moveTabToExistingGroup(newTab, splitGroup);
+        oldTab.before(newTab);
+      }
+
+      splitData.tabs[oldTabIndex] = newTab;
+      splitNode.tab = newTab;
+      this._tabToSplitNode.delete(oldTab);
+      this._tabToSplitNode.set(newTab, splitNode);
+
+      this.resetTabState(oldTab, false);
+      if (oldTab.group?.hasAttribute("split-view-group")) {
+        gBrowser.ungroupTab(oldTab);
+        this.#dispatchItemEvent("ZenTabRemovedFromSplit", oldTab);
+      }
+
+      this.activateSplitView(splitData, true);
+      if (newTab.group?.hasAttribute("split-view-group")) {
+        this.#dispatchItemEvent("ZenSplitViewTabsSplit", newTab.group);
+      }
+      return true;
+    } finally {
+      this._replacingAnchoredTab = false;
+    }
+  }
+
+  /**
+   * Sets the tab that remains fixed while other tabs replace its split peer.
+   * Passing null disables anchored behavior for the split.
+   *
+   * @param {Tab|null} tab - The tab to anchor, or null to disable anchoring.
+   * @param {object} [splitData] - The split data containing the tab.
+   * @returns {boolean} Whether the anchor state was updated.
+   */
+  setAnchorTab(tab, splitData = undefined) {
+    splitData ??= this._data.find(group => group.tabs.includes(tab));
+    if (!splitData || splitData.tabs.length !== 2) {
+      return false;
+    }
+    if (tab && !splitData.tabs.includes(tab)) {
+      return false;
+    }
+
+    const previousAnchor = splitData.anchorTab;
+    previousAnchor?.removeAttribute("zen-split-view-anchor");
+    previousAnchor?.linkedBrowser
+      ?.closest(".browserSidebarContainer")
+      ?.removeAttribute("zen-split-view-anchor");
+    splitData.anchorTab = tab;
+    tab?.setAttribute("zen-split-view-anchor", "true");
+    tab?.linkedBrowser
+      ?.closest(".browserSidebarContainer")
+      ?.setAttribute("zen-split-view-anchor", "true");
+    this.#updateAnchorButtons(splitData);
+    return true;
+  }
+
+  #getAnchorPickerContinuation(splitData, anchorTab) {
+    const root = splitData.layoutTree;
+    const anchorNode = this.getSplitNodeFromTab(anchorTab);
+    const anchorIndex = root?.children?.indexOf(anchorNode) ?? -1;
+    const paneSizes = root?.children?.map(node => node.sizeInParent) ?? null;
+
+    if (root?.direction === "column") {
+      return {
+        side: anchorIndex === 0 ? "bottom" : "top",
+        paneSizes,
+      };
+    }
+    return {
+      side: anchorIndex === 0 ? "right" : "left",
+      paneSizes,
+    };
+  }
+
+  toggleAnchorTab(tab) {
+    const splitData = this._data.find(group => group.tabs.includes(tab));
+    if (!splitData) {
+      return false;
+    }
+    return this.setAnchorTab(
+      splitData.anchorTab === tab ? null : tab,
+      splitData
+    );
+  }
+
+  #updateAnchorButtons(splitData) {
+    for (const tab of splitData.tabs) {
+      const container = tab.linkedBrowser?.closest(
+        ".browserSidebarContainer"
+      );
+      const button = container?.querySelector(".zen-tab-anchor-button");
+      if (!button) {
+        continue;
+      }
+      const isAnchor = splitData.anchorTab === tab;
+      button.hidden = splitData.tabs.length !== 2;
+      button.toggleAttribute("checked", isAnchor);
+      button.setAttribute("aria-pressed", isAnchor.toString());
+      document.l10n.setAttributes(
+        button,
+        isAnchor
+          ? "zen-split-view-unanchor-tab"
+          : "zen-split-view-anchor-tab"
+      );
+    }
   }
 
   /**
@@ -1120,9 +1332,11 @@ class nsZenViewSplitter extends nsZenDOMOperatedFeature {
   resetTabState(tab, forUnsplit) {
     tab.splitView = false;
     tab.removeAttribute("split-view");
+    tab.removeAttribute("zen-split-view-anchor");
     tab.linkedBrowser.zenModeActive = false;
     const container = tab.linkedBrowser.closest(".browserSidebarContainer");
     container.removeAttribute("is-zen-split");
+    container.removeAttribute("zen-split-view-anchor");
     container.style.inset = "";
     this._removeHeader(container);
     this.resetContainerStyle(container);
@@ -1154,6 +1368,7 @@ class nsZenViewSplitter extends nsZenDOMOperatedFeature {
    */
   removeGroup(groupIndex) {
     const group = this._data[groupIndex];
+    group.anchorTab?.removeAttribute("zen-split-view-anchor");
     for (const tab of group.tabs.reverse()) {
       if (tab.group?.hasAttribute("split-view-group")) {
         gBrowser.ungroupTab(tab);
@@ -1465,7 +1680,14 @@ class nsZenViewSplitter extends nsZenDOMOperatedFeature {
         this.#useTabsToSplit(tabs);
         this.#moveTabsToContainer(tabs, tabs[tabIndexToUse]);
         const gridTypeChange = gridType && group.gridType !== gridType;
-        const newTabsAdded = tabs.find(t => !group.tabs.includes(t));
+        const tabsToAdd = tabs.filter(tab => !group.tabs.includes(tab));
+        const newTabsAdded = tabsToAdd.length > 0;
+        if (
+          group.anchorTab &&
+          group.tabs.length + tabsToAdd.length > 2
+        ) {
+          this.setAnchorTab(null, group);
+        }
         if (gridTypeChange && !newTabsAdded) {
           // reset layout
           group.gridType = gridType;
@@ -1624,6 +1846,7 @@ class nsZenViewSplitter extends nsZenDOMOperatedFeature {
     // caused by CSS rules that hide containers without zen-split attribute
     // when the parent has zen-split-view attribute.
     this.applyGridToTabs(splitData.tabs);
+    this.#updateAnchorButtons(splitData);
 
     this.tabBrowserPanel.setAttribute("zen-split-view", "true");
     document
@@ -1713,7 +1936,20 @@ class nsZenViewSplitter extends nsZenDOMOperatedFeature {
     });
     const rearrangeButton = document.createXULElement("toolbarbutton");
     rearrangeButton.classList.add("zen-tab-rearrange-button");
+    const anchorButton = document.createXULElement("toolbarbutton");
+    anchorButton.classList.add("zen-tab-anchor-button");
+    anchorButton.setAttribute("aria-pressed", "false");
+    document.l10n.setAttributes(anchorButton, "zen-split-view-anchor-tab");
+    anchorButton.addEventListener("click", event => {
+      event.stopPropagation();
+      const browser = container.querySelector("browser");
+      const tab = browser && gBrowser.getTabForBrowser(browser);
+      if (tab) {
+        this.toggleAnchorTab(tab);
+      }
+    });
     header.appendChild(rearrangeButton);
+    header.appendChild(anchorButton);
     header.appendChild(removeButton);
     headerContainer.appendChild(header);
     return headerContainer;
@@ -2258,6 +2494,9 @@ class nsZenViewSplitter extends nsZenDOMOperatedFeature {
           !group.tabs.includes(draggedTab) &&
           group.tabs.length < this.MAX_TABS
         ) {
+          if (group.anchorTab && group.tabs.length === 2) {
+            this.setAnchorTab(null, group);
+          }
           // First move the tab to the split view group
           let splitGroup = droppedOnTab.group;
           if (
@@ -2564,7 +2803,18 @@ class nsZenViewSplitter extends nsZenDOMOperatedFeature {
     });
   }
 
-  createEmptySplit(side = "right") {
+  /**
+   * Opens Zen's existing empty-split picker.
+   *
+   * @param {string} side - The side where the empty pane should appear.
+   * @param {object} [options] - Optional state to continue an anchored split.
+   * @param {Tab|null} [options.anchorTab] - The tab to re-anchor after a pick.
+   * @param {number[]|null} [options.paneSizes] - Existing two-pane proportions.
+   */
+  createEmptySplit(
+    side = "right",
+    { anchorTab = null, paneSizes = null } = {}
+  ) {
     const selectedTab = gBrowser.selectedTab;
     const emptyTab = gZenWorkspaces._emptyTab;
     const gridType = side === "top" || side === "bottom" ? "hsep" : "vsep";
@@ -2575,9 +2825,13 @@ class nsZenViewSplitter extends nsZenDOMOperatedFeature {
       gridType,
       layoutTree: this.calculateLayoutTree(tabs, gridType),
     };
+    this.#applyPaneSizes(data, paneSizes);
     this.#withoutSplitViewTransition(() => {
       this._data.push(data);
       this.activateSplitView(data);
+      if (anchorTab === selectedTab) {
+        this.setAnchorTab(anchorTab, data);
+      }
       gBrowser.selectedTab = emptyTab;
       setTimeout(() => {
         const closeToken = {};
@@ -2624,13 +2878,19 @@ class nsZenViewSplitter extends nsZenDOMOperatedFeature {
               });
               gBrowser.selectedTab = selectedTab;
               this.resetTabState(emptyTab, false);
-              this.splitTabs(
+              const splitData = this.splitTabs(
                 topOrLeft
                   ? [newSelectedTab, selectedTab]
                   : [selectedTab, newSelectedTab],
                 gridType,
                 topOrLeft ? 0 : 1
               );
+              if (splitData) {
+                this.#applyPaneSizes(splitData, paneSizes);
+                if (anchorTab === selectedTab) {
+                  this.setAnchorTab(anchorTab, splitData);
+                }
+              }
             } else {
               cleanup(onSwitch, groupIndex);
             }
@@ -2646,6 +2906,19 @@ class nsZenViewSplitter extends nsZenDOMOperatedFeature {
         }
       });
     });
+  }
+
+  #applyPaneSizes(splitData, paneSizes) {
+    const children = splitData.layoutTree?.children;
+    if (!paneSizes || !children || paneSizes.length !== children.length) {
+      return;
+    }
+    children.forEach((child, index) => {
+      child.sizeInParent = paneSizes[index];
+    });
+    if (this._data[this.currentView] === splitData) {
+      this.applyGridLayout(splitData.layoutTree);
+    }
   }
 
   get splitViewBrowsers() {

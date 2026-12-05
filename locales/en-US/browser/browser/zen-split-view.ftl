@@ -18,3 +18,9 @@ zen-split-link =
 zen-split-view-modifier-header = Split View
 zen-split-view-modifier-activate-reallocation =
     .label = Activate reallocation
+
+zen-split-view-anchor-tab =
+    .tooltiptext = Keep this pane visible while switching tabs
+
+zen-split-view-unanchor-tab =
+    .tooltiptext = Stop keeping this pane visible
